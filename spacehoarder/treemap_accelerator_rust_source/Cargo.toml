@@ -1,0 +1,13 @@
+[package]
+name = "treemap_accelerator"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "treemap_accelerator"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.20.0", features = ["extension-module"] }
+cairo-rs = "0.18"
+cairo-sys-rs = "0.18"

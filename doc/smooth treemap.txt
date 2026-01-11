@@ -1,0 +1,171 @@
+Excellent observation, Yash. You've pinpointed a classic and important GUI performance issue. The "30 FPS" feeling during resizing is real, even on fast hardware. Let's break down why it's happening and implement a professional-grade solution.
+
+### The Core Problem: Over-Calculation
+
+The lag comes from the fact that our `TreemapWidget` is recalculating the **entire complex layout** every single time the window size changes, even by one pixel, during a resize drag.
+
+Here's the sequence of events causing the stutter:
+
+1.  You drag the window border.
+2.  GTK emits a "draw" signal.
+3.  The `do_draw` method runs.
+4.  It sees the size has changed (`(width, height) != self._last_size`).
+5.  It immediately calls the expensive, recursive `_get_all_rects_for_model` function.
+6.  This entire calculation blocks the main UI thread.
+7.  Only after the calculation is done can the frame be drawn.
+8.  You move the mouse another pixel, and the whole expensive process repeats.
+
+The UI can't keep up with the rapid-fire resize events, leading to dropped frames and that "laggy" feeling.
+
+### The Solution: Debouncing & Scaling
+
+Instead of recalculating on every frame, we'll implement a much smarter strategy:
+
+1.  **Debounce the Recalculation:** When you resize, we won't recalculate immediately. Instead, we'll start a short timer (e.g., 150ms). If another resize event comes in, we reset the timer. The expensive layout calculation will only run *once*, after you've stopped resizing for 150ms.
+2.  **Scale the Existing Layout:** While you are actively dragging the window, we will take the *last known good layout* and simply scale it to fit the new window dimensions. This is a computationally cheap operation that Cairo can do instantly, resulting in a perfectly fluid, smooth resize animation.
+
+This combination gives you the best of both worlds: immediate visual feedback and efficient resource use.
+
+Let's implement this. The changes will be entirely within `treemap_widget.py`.
+
+---
+
+### 🎯 Objective: Implement Debounced Resizing for a Smooth UI
+
+Here are the precise changes for `spacehoarder/treemap_widget.py`.
+
+#### In `treemap_widget.py`:
+
+**1. Add New State Variables in `__init__`**
+
+We need to track the resize timer and the dimensions for which the layout was last calculated.
+
+```python
+# In class TreemapWidget:
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.POINTER_MOTION_MASK)
+        self.connect("configure-event", self._on_configure) # Add this signal connection
+        self.set_has_tooltip(True)
+
+        self._model = None
+        self._file_rects = []
+        self._message = None
+        
+        # --- START NEW CODE ---
+        self._resize_timer_id = 0      # ID of the GLib timeout for debouncing
+        self._layout_size = (-1, -1)   # The width/height the _file_rects were calculated for
+        # --- END NEW CODE ---
+```
+
+**2. Add the Debounce Handler and Layout Calculator Methods**
+
+These two new methods contain the core logic for the fix.
+
+```python
+# In class TreemapWidget, add these two new methods after __init__:
+
+    def _on_configure(self, widget, event):
+        """GTK signal handler for when the widget is resized."""
+        # If a timer is already running, cancel it. We only want to
+        # recalculate after the *last* resize event.
+        if self._resize_timer_id > 0:
+            GLib.source_remove(self._resize_timer_id)
+
+        # Start a new timer to recalculate the layout after 150ms of inactivity.
+        self._resize_timer_id = GLib.timeout_add(150, self._recalculate_layout)
+        return False # Propagate the event
+
+    def _recalculate_layout(self):
+        """
+        Performs the expensive layout calculation. This is called by the
+        debounced timer.
+        """
+        rect = self.get_allocation()
+        width, height = rect.width, rect.height
+
+        # Only recalculate if there's a model and the size has actually changed.
+        if self._model and (width, height) != self._layout_size:
+            self._layout_size = (width, height)
+            self._file_rects = self._get_all_rects_for_model(self._model, self._layout_size)
+        
+        self.queue_draw() # Trigger a redraw with the new layout
+        
+        # --- CRITICAL: Reset the timer ID ---
+        self._resize_timer_id = 0
+        return GLib.SOURCE_REMOVE # Ensures the timer only runs once
+```
+
+**3. Modify `set_model` and `show_message`**
+
+These methods need to be updated to reset our new state variables and trigger an immediate recalculation.
+
+```python
+# In class TreemapWidget:
+    # REPLACE the existing set_model method
+    def set_model(self, dir_model):
+        self._model = dir_model
+        self._message = None
+        self._layout_size = (-1, -1) # Reset layout size to force recalc
+        self._recalculate_layout()   # Recalculate layout for the new model
+
+    # REPLACE the existing show_message method
+    def show_message(self, text):
+        self._model = None
+        self._file_rects = []
+        self._message = text
+        self._layout_size = (-1, -1) # Reset state
+        self.queue_draw()
+```
+
+**4. Overhaul `do_draw` to Perform Scaling**
+
+This is the final and most important change. We're removing the calculation logic from `do_draw` and adding the scaling logic.
+
+```python
+# In class TreemapWidget:
+    # REPLACE the entire do_draw method with this new version:
+    def do_draw(self, cr):
+        rect = self.get_allocation()
+        width, height = rect.width, rect.height
+        style_context = self.get_style_context()
+        bg_color = style_context.get_background_color(Gtk.StateFlags.NORMAL)
+        Gdk.cairo_set_source_rgba(cr, bg_color)
+        cr.rectangle(0, 0, width, height)
+        cr.fill()
+
+        if self._message:
+            self._draw_message(cr, width, height)
+        elif self._file_rects:
+            # --- START: NEW SCALING LOGIC ---
+            # Get the size the layout was calculated for
+            layout_w, layout_h = self._layout_size
+
+            # If the current size is different, calculate scaling factors
+            if layout_w > 0 and layout_h > 0 and (width != layout_w or height != layout_h):
+                scale_x = width / layout_w
+                scale_y = height / layout_h
+                
+                # Apply the scaling to the cairo context
+                cr.save()
+                cr.scale(scale_x, scale_y)
+                self._draw_file_rects(cr)
+                cr.restore()
+            else:
+                # If sizes match, just draw directly
+                self._draw_file_rects(cr)
+            # --- END: NEW SCALING LOGIC ---
+        elif self._model is not None:
+             self._draw_message(cr, width, height, f"Directory '{self._model.name}' is empty or inaccessible.")
+        
+        return False
+```
+
+### Summary of Changes
+
+1.  **State Management**: We added `_resize_timer_id` and `_layout_size` to manage the debouncing process.
+2.  **Event Handling**: We now listen to the `configure-event` (resize/move) to trigger our debouncing logic in `_on_configure`.
+3.  **Decoupling**: The expensive `_get_all_rects_for_model` is no longer called inside the high-frequency `do_draw` method. It's now in its own `_recalculate_layout` function, called only when needed.
+4.  **Live Scaling**: The `do_draw` method is now much leaner. Its main job during a resize is to apply a simple, fast `cr.scale()` transformation, providing a fluid preview.
+
+Apply these changes to `treemap_widget.py`. The resizing performance will be dramatically improved, giving the application a much more responsive and professional feel. Let me know once you've applied the changes.

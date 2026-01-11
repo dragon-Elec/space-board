@@ -1,0 +1,4 @@
+connect the UI slector to scanner. 
+yeh thats it just connect it 
+
+and and later if you feeling corny. make AVX dectation to avoid crashing the application.
